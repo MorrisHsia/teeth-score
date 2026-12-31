@@ -141,13 +141,14 @@ const MODEL={"n":[[0],[1,0,3,2,0,3,16,1],[1,1,3,2,0,16,40,1],[1,2,1,1,0,40,80,1]
    小型神經網路（見 tools/model）在照片上找出六顆前牙的四角 → 修正鏡頭角度 → 計分。
    Teeth.open(imageData)                 建立照片（含縮圖階層，各瀏覽器結果一致）
    Teeth.find(photo, arch)               自動找嘴巴並量測
-   Teeth.measure(photo, view, arch)      在指定取景框量測
+   Teeth.measure(photo, view, arch)      在指定取景框量測；會自動重新置中，四角以回傳的 view 為準
    Teeth.score(teeth, arch, pose)        由四角計分 */
 const Teeth = (() => {
   const W = 900, H = 360, NW = 320, NH = 128;
   // 中線往外的牙齒名稱、門牙平均實際寬度 (mm)，用來把像素換算成約略的 mm
   const ARCH = { upper: { mm: 8.5, lateral: .5, quad: ['1', '2'] }, lower: { mm: 5.4, lateral: 0, quad: ['4', '3'] } };
   const NAMES = ['正中門牙', '側門牙', '犬齒'];
+  const FLESH = .5; // 牙齒周圍至少要有這麼多比例像嘴唇、牙齦或皮膚
   const SURE = .4; // 把握度低於此值的牙齒先不計分，等使用者確認
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v)), sig = v => 1 / (1 + Math.exp(-v)), rad = Math.PI / 180;
   const redness = (r, g, b) => (g - r > 18 || b - r > 25) ? .35 : (r - g) / (r + g + b + 30); // 藍綠色不可能是牙齒，直接當成很不像
@@ -179,10 +180,14 @@ const Teeth = (() => {
   function pick(P) { const wide = P.map(t => t[2][0][0] - t[3][0][0]).sort((a, b) => a - b), U = Math.max(.03, 1.15 * (wide[2] + wide[3]) / 2), lg = m => Math.log(m + .01), over = (x, free) => Math.max(0, x - free), K = pick.k;
     const C = P.map(t => { const side = (top, low) => low.map(l => { let b = null; for (const u of top) { const v = .5 * lg(u[2]) - 2 * over(Math.abs(u[0] - l[0]) / U, .35) - 2 * over(Math.abs((l[1] - u[1]) / U - 1.1), .5); if (!b || v > b.v) b = { u, l, v }; } b.v += lg(l[2]); return b; });
       return side(t[0], t[3]).flatMap(L => side(t[1], t[2]).map(R => { const w = (R.l[0] - L.l[0]) / U, at = (l, u) => l[0] + Math.min(1, .35 * U / Math.max(1e-3, l[1] - u[1])) * (u[0] - l[0]);
-        return { q: [L.u, R.u, R.l, L.l], x: (L.l[0] + R.l[0]) / 2 / U, y: (L.l[1] + R.l[1]) / 2 / U, w, a: at(L.l, L.u) / U, b: at(R.l, R.u) / U, v: L.v + R.v - K[0] * over(.5, w) - 4 * over(w, 1.25) - K[1] * over(Math.abs(R.l[1] - L.l[1]) / U / Math.max(.2, w), .45) }; })).sort((a, b) => b.v - a.v).slice(0, 9); });
-    let S = C[0].map(c => ({ v: c.v, path: [c] })); for (let i = 1; i < 6; i++) S = C[i].map(c => { let b = null; for (const s of S) { const p = s.path[i - 1], v = s.v - Math.min(3, K[3] * over(Math.abs(c.a - p.b), .12)) - K[2] * over(.6, (c.x - p.x) / Math.max(.3, (c.w + p.w) / 2)) - Math.min(1, over(Math.abs(c.y - p.y), .5)) - (i === 3 ? K[4] * over(Math.abs(Math.log(Math.max(.1, c.w) / Math.max(.1, p.w))), .2) : 0); if (!b || v > b.v) b = { v, path: s.path }; } return { v: b.v + c.v, path: [...b.path, c] }; });
-    return S.reduce((a, b) => b.v > a.v ? b : a).path.map(c => c.q); }
-  pick.k = [6, 3, 6, 4, 3]; // 過窄、切緣過斜、兩顆疊在一起、不相鄰、兩顆正中門牙寬度差太多的扣分
+        return { q: [L.u, R.u, R.l, L.l], x: (L.l[0] + R.l[0]) / 2 / U, y: (L.l[1] + R.l[1]) / 2 / U, w, a: at(L.l, L.u) / U, b: at(R.l, R.u) / U, v: L.v + R.v - K[6] * over(Math.abs((R.u[0] - L.u[0]) / U - w), .2) - K[0] * over(.5, w) - 4 * over(w, 1.25) - K[1] * over(Math.abs(R.l[1] - L.l[1]) / U / Math.max(.2, w), .45) }; })).sort((a, b) => b.v - a.v).slice(0, 9); });
+    // 每顆牙也可以「看不出來」（扣 K[5]）：兩顆牙搶同一個位置時，寧可少認一顆，也不硬拼出又窄又歪的形狀。正中門牙一定要有
+    let S = [...C[0].map(c => ({ v: c.v, path: [c], p: c, at: 0, miss: 0 })), { v: -K[5], path: [null], p: null, at: -1, miss: 1 }];
+    for (let i = 1; i < 6; i++) { const N = C[i].map(c => { let b = null; for (const s of S) { const p = s.p; let v = s.v; if (p) { const gap = c.a - p.b; v -= Math.min(3, K[3] * over(i - s.at > 1 ? Math.max(-gap, gap - 1) : Math.abs(gap), .12)) + K[2] * over(.6, (c.x - p.x) / Math.max(.3, (c.w + p.w) / 2)) + Math.min(1, over(Math.abs(c.y - p.y), .5)) + (i === 3 ? K[4] * over(Math.abs(Math.log(Math.max(.1, c.w) / Math.max(.1, p.w))), .2) : 0); } if (!b || v > b.v) b = { v, s }; } return { v: b.v + c.v, path: [...b.s.path, c], p: c, at: i, miss: b.s.miss }; });
+      if (i !== 2 && i !== 3) for (const s of S) if (s.at === i - 1 && s.miss < 2) N.push({ v: s.v - K[5], path: [...s.path, null], p: s.p, at: s.at, miss: s.miss + 1 }); S = N; }
+    const Q = S.reduce((a, b) => b.v > a.v ? b : a).path.map(c => c && c.q), none = (x, y) => Object.assign([x, y, 0], { sd: 1, seen: 0 });
+    return Q.map((q, i) => { if (q) return q; const a = Q[i - 1], b = Q[i + 1], n = a || b; if (a && b) { const wide = Math.max(0, .3 * U - (b[3][0] - a[2][0])) / 2; return [none(a[1][0] - wide, a[1][1]), none(b[0][0] + wide, b[0][1]), none(b[3][0] + wide, b[3][1]), none(a[2][0] - wide, a[2][1])]; } const d = (a ? 1 : -1) * (n[2][0] - n[3][0]); return n.map(c => none(c[0] + d, c[1])); }); }
+  pick.k = [6, 3, 6, 4, 3, 3, 8]; // 過窄、切緣過斜、兩顆疊在一起、不相鄰、兩顆正中門牙寬度差太多、看不出來、上下寬度不合的扣分
   function once(p, v, arch, mir, sat = 1) { // 單次推論
     const flip = arch === 'lower', [hm, , ax] = net.run(sample(p, v, flip, mir, buf, sat)), P = []; for (let t = 0; t < 6; t++) { const T = mir ? 5 - t : t; P.push([0, 1, 2, 3].map(j => peaks(hm, T * 4 + (mir ? [1, 0, 3, 2][j] : j)).map(([x, y, m]) => [mir ? 1 - x : x, y, m]))); }
     return place({ v, P, p: P.map((_, t) => sig(ax.d[mir ? 5 - t : t])), frame: sig(ax.d[6]), yaw: ax.d[7] * 10 * (mir ? -1 : 1), pitch: ax.d[8] * 10 }, arch); }
@@ -200,7 +205,21 @@ const Teeth = (() => {
   // 牙齦很紅或偏色的照片，有時轉成灰階反而看得清楚：第一次兩種都看，採用較有把握的一種
   async function looks(p, v, arch, budget = 2500) { await load(); const t0 = Date.now(), at = ([dx, dy, z, da, mir], sat) => once(p, { cx: v.cx + dx * v.fw, cy: v.cy + dy * v.fw, fw: v.fw * z, ang: v.ang + da }, arch, mir, sat), a = at(LOOK[0], 1), b = at(LOOK[0], 0), sat = good(b) > good(a) + .1 ? 0 : 1, R = [sat ? a : b];
     for (const l of LOOK.slice(1)) { await rest(); if (Date.now() - t0 > budget && R.length > 1) break; R.push(at(l, sat)); } return R; }
-  const measure = async (p, v, arch, budget) => { const r = merge(await looks(p, v, arch, budget), v, arch); r.un = uneven(p, v, r.teeth, arch); r.side = sideways(r); return r; };
+  const measure = async (p, v, arch, budget = 2500) => { const t0 = Date.now(); let R = await looks(p, v, arch, budget), r = merge(R, v, arch);
+    // 重新置中後位置有變，就在新位置再看一輪，兩輪一起合併：同一個人換張照片時分數比較穩
+    const n = recenter(outline(r, v), v); if (Math.hypot(n.cx - v.cx, n.cy - v.cy) / v.fw + Math.abs(Math.log(n.fw / v.fw)) + Math.abs(n.ang - v.ang) / 60 >= .03 && n.fw < 4 * p.w && Date.now() - t0 < budget / 2) { v = n; R = [...R, ...await looks(p, v, arch, budget)]; r = merge(R, v, arch); }
+    r.view = v; r.un = uneven(p, v, r.teeth, arch); r.side = sideways(r); r.flesh = flesh(p, v, outline(r, v).teeth, arch); return r; };
+  // 取景框座標換回照片座標
+  const outline = (r, v) => { const k = v.fw / W, a = v.ang * rad, c = Math.cos(a) * k, s = Math.sin(a) * k; return { teeth: r.teeth.map(t => ({ p: t.sure, q: t.q.map(([x, y]) => [v.cx + (x - W / 2) * c - (y - H / 2) * s, v.cy + (x - W / 2) * s + (y - H / 2) * c]) })) }; };
+  // 牙齒上方應該是嘴唇、牙齦或皮膚的顏色；口紅或燈光讓顏色特別時，改看外圍一圈是不是皮膚，標準也嚴一點。回傳像的比例（0–1），衣服上的字、磁磚等會很低。黑白照片無法判斷，回傳 1
+  function flesh(p, v, teeth, arch) { if (grey(p)) return 1; const u = Math.abs(teeth[3].q[2][0] - teeth[2].q[3][0]), L = level(p, Math.max(0, Math.round(Math.log2(Math.max(1, u / 45))))), qx = L.w / p.w, qy = L.h / p.h, a = v.ang * rad, k = v.fw / W, c = Math.cos(a) * k, s = Math.sin(a) * k, lip = [0, 0, 0], ring = [0, 0, 0];
+    const add = (o, X, Y) => { const x = Math.round(X * qx - .5), y = Math.round(Y * qy - .5); if (x < 0 || y < 0 || x >= L.w || y >= L.h) return; const i = (y * L.w + x) * 4, R = L.d[i], G = L.d[i + 1], B = L.d[i + 2], hi = Math.max(R, G, B), lo = Math.min(R, G, B), sat = (hi - lo) / Math.max(1, hi); if (hi < 25) return; o[0]++;
+      const hue = hi === lo ? 180 : 60 * (hi === R ? (G - B) / (hi - lo) : hi === G ? 2 + (B - R) / (hi - lo) : 4 + (R - G) / (hi - lo)); if (hi === R && hue < 51 && hue > -27 && sat > .12 && sat < .8) o[1]++; if (sat > .1 && (hue > -70 && hue < 0 || hue > 290 ? sat < .85 : hue <= 50 && sat < (hue > 14 ? .95 : .82))) o[2]++; };
+    for (const { q: [A, B, C, D] } of teeth) for (let i = 0; i < 4; i++) { const f = (i + .5) / 4, tx = A[0] + (B[0] - A[0]) * f, ty = A[1] + (B[1] - A[1]) * f, bx = D[0] + (C[0] - D[0]) * f, by = D[1] + (C[1] - D[1]) * f; for (const g of [.15, .3, .45, .6, .8]) add(lip, tx + (tx - bx) * g, ty + (ty - by) * g); }
+    for (let y = -480; y <= 480; y += 30) for (let x = -750; x <= 750; x += 30) if (Math.abs(x) > 410 || Math.abs(y) > 150) add(ring, v.cx + x * c - y * s, v.cy + x * s + y * c);
+    return lip[0] < 12 ? 1 : Math.max(lip[1] / lip[0], Math.min(lip[2] / lip[0], ring[0] < 60 ? 1 : ring[2] / ring[0]) - .25); }
+  // 整張照片幾乎沒有顏色 = 黑白照片
+  function grey(p) { if (p.grey === undefined) { let k = 0; while (Math.max(p.w, p.h) >> k > 200) k++; const { w, h, d } = level(p, k); let s = 0; for (let i = 0; i < w * h * 4; i += 4) s += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]); p.grey = s / (w * h) < 10; } return p.grey; }
   // 越大越不像正面照：左右顏色差、左右牙齒分布差、左右轉角、沒把握的程度。係數與門檻只用電腦產生的正面照訂（保留其中 98.5%）
   const SIDE = 13, sideways = r => (r.un ? r.un[0] / .14 + r.un[1] / .15 : 4.6) + Math.abs(r.pose.yaw) / 4.1 + (1 - r.conf) / .13;
   // 把各次看到的高點換算到同一個取景框、聚成幾群（位置相近的算同一處，機率相加），再一次挑出最合理的一排牙。
@@ -214,6 +233,8 @@ const Teeth = (() => {
         const g = G.filter((q, k) => G.findIndex(z => z.i === q.i) === k), [x, dx] = mid(g.map(q => q.x)), [y, dy] = mid(g.map(q => q.y)), m = g.reduce((z, q) => z + q.m, 0) / n; if (!out.length || m > .03) out.push(Object.assign([x, y, m], { sd: Math.hypot(dx, dy), seen: new Set(g.filter(q => q.m > .2).map(q => q.i)).size / n })); L = L.filter(q => !G.includes(q)); }
       return out; }));
     const Q = pick(P), unit = Math.max(1e-6, (Q[2][2][0] - Q[2][3][0] + Q[3][2][0] - Q[3][3][0]) / 2), cx = r => { const f = t => (t.q[2][0] + t.q[3][0]) / 2, g = t => (t.q[2][1] + t.q[3][1]) / 2, X = (f(r.teeth[2]) + f(r.teeth[3])) / 2 - v.cx, Y = (g(r.teeth[2]) + g(r.teeth[3])) / 2 - v.cy; return (X * c + Y * s) / v.fw + .5; };
+    if (merge.par) { const side = (q, k) => Math.atan2(q[k][0] - q[3 - k][0], q[3 - k][1] - q[k][1]), dev = Q.map(q => Math.abs(side(q, 0) - side(q, 1))), ok = Q.map((q, i) => dev[i] < merge.par && q[2][2] ? (side(q, 0) + side(q, 1)) / 2 : null);
+      Q.forEach((q, i) => { if (dev[i] < merge.par || !q[2][2]) return; const near = ok.filter((v, j) => v !== null && Math.abs(j - i) < 4).sort((x, y) => x - y), aim = near.length ? near[near.length >> 1] : 0, k = Math.abs(side(q, 0) - aim) < Math.abs(side(q, 1) - aim) ? 0 : 1, o = 1 - k; q[o] = Object.assign([q[3 - o][0] + q[k][0] - q[3 - k][0], q[3 - o][1] + q[k][1] - q[3 - k][1], q[o][2]], { sd: q[o].sd, seen: q[o].seen }); }); }
     const teeth = Q.map((q, i) => { const sd = Math.sqrt((q[2].sd ** 2 + q[3].sd ** 2) / 2) / unit, agree = (q[2].seen + q[3].seen) / 2, p = mean(r => r.p[i]); return { pos: i - 3, q: q.map(([x, y]) => [x * W, up * (y - h / 2) * W + H / 2]), p, sd, agree, sure: p * clamp(1.6 - sd / merge.sd, 0, 1) * clamp(agree * 2 - .4, 0, 1) }; });
     // 左右兩顆幾乎疊在同一個位置：其中一顆是重複認到的，較沒把握的那顆不計分
     for (let i = 0; i < 5; i++) { const [A, B] = [teeth[i], teeth[i + 1]], m = (t, d) => (t.q[2][d] + t.q[3][d]) / 2, wd = t => Math.abs(t.q[2][0] - t.q[3][0]), w = (wd(A) + wd(B)) / 2; if (m(B, 0) - m(A, 0) < merge.twin * w && Math.abs(m(B, 1) - m(A, 1)) < .5 * w) { const o = A.sure < B.sure ? A : B; o.sure *= .3; } }
@@ -226,24 +247,25 @@ const Teeth = (() => {
     for (let y = -1.3; y < 1; y += .3) for (let x = .15; x < 3; x += .3) { const pt = [-1, 1].map(g => { const X = o[0] + ax[0] * g * x * U + ay[0] * y * U - W / 2, Y = o[1] + ax[1] * g * x * U + ay[1] * y * U - H / 2, i = Math.round((v.cx + X * c - Y * s) * qx - .5), j = Math.round((v.cy + X * s + Y * c) * qy - .5); if (i < 1 || j < 1 || i > L.w - 2 || j > L.h - 2) return null; const q = [0, 0, 0]; for (let e = -1; e < 2; e++) for (let f = -1; f < 2; f++) for (let z = 0; z < 3; z++) q[z] += L.d[((j + e) * L.w + i + f) * 4 + z] / 9; const lum = (q[0] + q[1] + q[2]) / 3, red = q[0] - (q[1] + q[2]) / 2; return [red, 1 / (1 + Math.exp((60 - lum) / 25)) / (1 + Math.exp((red - 45) / 12))]; }); if (pt[0] && pt[1]) { D[0].push(pt[0]); D[1].push(pt[1]); } }
     const N = D[0].length; if (N < 20) return null; return [5, .05].map((e, z) => { const A = D[0].map(q => q[z]), B = D[1].map(q => q[z]), all = [...A, ...B], mean = all.reduce((x, y) => x + y, 0) / all.length, sd = Math.sqrt(all.reduce((x, y) => x + (y - mean) ** 2, 0) / all.length); return A.reduce((x, y, i) => x + Math.abs(y - B[i]), 0) / N / (sd + e); }); }
 
+  merge.par = .35; // 兩側夾角超過 20 度就不像一顆牙
   merge.twin = .5;
   merge.near = .1; // 相距多少門牙寬以內算同一處
   merge.sd = .13; // 各次位置差異的容許值（門牙寬的比例）
 
   // ---------- 找嘴巴 ----------
   // 先用顏色找候選：中間亮而不紅、上下是偏紅的嘴唇或牙齦；再由網路逐一確認
-  function locate(p) { let k = 0; while (Math.max(p.w, p.h) >> k > 640) k++; const { w, h, d: data } = level(p, k), n = (w + 1) * (h + 1), IC = new Float64Array(n), IL = new Float64Array(n), IB = new Float64Array(n), sc = p.w / w;
+  function locate(p) { let k = 0; while (Math.max(p.w, p.h) >> k > 640) k++; const { w, h, d: data } = level(p, k), n = (w + 1) * (h + 1), IC = new Float64Array(n), IL = new Float64Array(n), IB = new Float64Array(n), sc = p.w / w, bw = grey(p);
     for (let y = 0; y < h; y++) { let a = 0, b = 0, c = 0; for (let x = 0; x < w; x++) { const q = (y * w + x) * 4, r = data[q], g = data[q + 1], bl = data[q + 2], e = redness(r, g, bl), cold = e === .35; a += cold ? 0 : e; c += cold; b += .299 * r + .587 * g + .114 * bl; const i = (y + 1) * (w + 1) + x + 1, u = i - w - 1; IB[i] = IB[u] + c; IC[i] = IC[u] + a; IL[i] = IL[u] + b; } }
     const box = (I, x, y, bw, bh) => { const x0 = clamp(Math.round(x - bw / 2), 0, w - 1), x1 = clamp(Math.round(x + bw / 2), x0 + 1, w), y0 = clamp(Math.round(y - bh / 2), 0, h - 1), y1 = clamp(Math.round(y + bh / 2), y0 + 1, h); return (I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0)); };
     const out = [], pick = []; for (let fw = Math.max(24, w * .06); fw <= w * 1.05; fw *= 1.15) { const fh = fw * .4, st = Math.max(1, fw / 24);
-      for (let y = fh * .5; y < h - fh * .5; y += st) for (let x = fw * .42; x < w - fw * .42; x += st * 1.5) { const c = box(IC, x, y, fw * .5, fh * .28), up = box(IC, x, y - fh * .42, fw * .4, fh * .16), dn = box(IC, x, y + fh * .42, fw * .4, fh * .16), red = Math.min(up, dn) + .5 * Math.max(up, dn) - 1.5 * c; if (red < .03 || box(IB, x, y, fw * .9, fh) > .08) continue;
-        const l = box(IL, x, y, fw * .5, fh * .28), lo = (box(IL, x, y - fh * .42, fw * .4, fh * .16) + box(IL, x, y + fh * .42, fw * .4, fh * .16)) / 2; out.push({ cx: x, cy: y, fw, v: red + .12 * clamp((l - lo) / (lo + 30), -.3, .8) }); } }
+      for (let y = fh * .5; y < h - fh * .5; y += st) for (let x = fw * .42; x < w - fw * .42; x += st * 1.5) { const c = box(IC, x, y, fw * .5, fh * .28), up = box(IC, x, y - fh * .42, fw * .4, fh * .16), dn = box(IC, x, y + fh * .42, fw * .4, fh * .16), red = bw ? 0 : Math.min(up, dn) + .5 * Math.max(up, dn) - 1.5 * c; if (!bw && (red < .03 || box(IB, x, y, fw * .9, fh) > .08)) continue;
+        const l = box(IL, x, y, fw * .5, fh * .28), lo = (box(IL, x, y - fh * .42, fw * .4, fh * .16) + box(IL, x, y + fh * .42, fw * .4, fh * .16)) / 2, lit = clamp((l - lo) / (lo + 30), -.3, .8); if (!bw || lit > .15) out.push({ cx: x, cy: y, fw, v: red + .12 * lit }); } }
     out.sort((a, b) => b.v - a.v); for (const o of out) { if (pick.every(q => Math.hypot(q.cx - o.cx, q.cy - o.cy) > .25 * o.fw || Math.abs(Math.log(q.fw / o.fw)) > .4)) pick.push(o); if (pick.length >= 12) break; }
     return pick.map(o => ({ cx: o.cx * sc, cy: o.cy * sc, fw: o.fw * sc, ang: 0 })); }
-  async function find(p, arch, budget = 6000) { await load(); const t0 = Date.now(), over = f => Date.now() - t0 > budget * f, C = [...locate(p), { cx: p.w / 2, cy: p.h / 2, fw: p.w, ang: 0 }, { cx: p.w / 2, cy: p.h / 2, fw: p.w * .6, ang: 0 }]; let best = null;
-    for (const sat of [1, 0]) { const S = []; for (const v of C) { const r = once(p, v, arch, 0, sat); S.push({ v, r, g: good(r) }); await rest(); if (over(sat ? .4 : .75) && S.length > 3) break; }
+  async function find(p, arch, budget = 6000) { await load(); const t0 = Date.now(), fit = r => good(r) * (flesh(p, r.v, r.teeth, arch) < FLESH ? .2 : 1), over = f => Date.now() - t0 > budget * f, C = [...locate(p), { cx: p.w / 2, cy: p.h / 2, fw: p.w, ang: 0 }, { cx: p.w / 2, cy: p.h / 2, fw: p.w * .6, ang: 0 }]; let best = null;
+    for (const sat of [1, 0]) { const S = []; for (const v of C) { const r = once(p, v, arch, 0, sat); S.push({ v, r, g: fit(r) }); await rest(); if (over(sat ? .4 : .75) && S.length > 3) break; }
       S.sort((a, b) => b.g - a.g);
-      for (const s of S.slice(0, 3)) { let { v, r, g } = s; for (let i = 0; i < 3; i++) { if (!best || g > best.g) best = { v, g }; const n = recenter(r, v); if (Math.abs(n.ang) > 50 || n.fw > 4 * p.w) break; const moved = Math.hypot(n.cx - v.cx, n.cy - v.cy) / v.fw + Math.abs(Math.log(n.fw / v.fw)) + Math.abs(n.ang - v.ang) / 60; v = n; r = once(p, v, arch, 0, sat); g = good(r); await rest(); if (g > best.g) best = { v, g }; if (moved < .03) break; } if (best.g > .8 || over(sat ? .6 : .95)) break; }
+      for (const s of S.slice(0, 3)) { let { v, r, g } = s; for (let i = 0; i < 3; i++) { if (!best || g > best.g) best = { v, g }; const n = recenter(r, v); if (Math.abs(n.ang) > 50 || n.fw > 4 * p.w) break; const moved = Math.hypot(n.cx - v.cx, n.cy - v.cy) / v.fw + Math.abs(Math.log(n.fw / v.fw)) + Math.abs(n.ang - v.ang) / 60; v = n; r = once(p, v, arch, 0, sat); g = fit(r); await rest(); if (g > best.g) best = { v, g }; if (moved < .03) break; } if (best.g > .8 || over(sat ? .6 : .95)) break; }
       if (best.g > .5 || over(.7)) break; }
     return best && best.g > .12 ? { view: best.v, conf: best.g } : null; }
 
@@ -331,7 +353,7 @@ const Teeth = (() => {
     for (const t of T) { const e = Math.max(Math.abs(t.level), t.tilt / 10, ...joints.filter(j => j.a === t.fdi || j.b === t.fdi).map(j => j.v / 1.5)); t.sev = e > 1 ? 2 : e > .6 ? 1 : 0; }
     return { ok: true, total: sum(parts), base, parts, teeth: T, joints, pairs, curve: fy, bow, px };
   }
-  return { open, find, measure, looks, merge, pick, place, uneven, sideways, SIDE, score, grade, NAMES, SURE, load, once, locate, good, lift, kind: () => net && net.kind };
+  return { open, find, measure, looks, merge, pick, place, uneven, sideways, SIDE, FLESH, score, grade, NAMES, SURE, load, once, locate, good, lift, kind: () => net && net.kind };
 })();
 /*<ENGINE*/
 </script>
@@ -367,10 +389,11 @@ async function load(source, isDemo) { stop(); const id = ++job; src = source; de
   setMode('frame'); syncSliders(); draw(); say('把前牙移到畫面中央並擺平，再按「開始評分」。'); }
 const unclear = () => arch === 'lower' ? '下排牙齒邊緣被遮住了，請微微張口再拍。' : '看不清楚門牙，請正面、微微張口再拍一張。';
 async function analyse(auto) { const id = ++job; sel = -1; hist = []; const no = t => { res = null; setMode('frame'); syncSliders(); draw(); say(t); };
-  if (!demo && view.fw < 60) { no('牙齒太小，請靠近一點拍。'); return; }
+  const small = v => !demo && v.fw < 110; if (small(view)) { no('牙齒太小，請靠近一點拍。'); return; } // 六顆前牙約 80 像素寬以下，分數不可靠
   if (!demo) say('正在分析…'); setMode('frame', true); const r = await Teeth.measure(photo, view, arch).catch(() => null); if (id !== job) return;
-  if (!r || r.conf < (auto === true ? .4 : .2) || r.side > Teeth.SIDE + (auto === true ? 0 : 5)) { no(unclear()); return; } // 自動取景時看不清楚就請使用者重拍，不硬給分數
-  pose = r.pose; teeth = r.teeth.map(t => ({ pos: t.pos, q: t.q, sure: t.sure, p: t.p })); setMode('edit'); update(); }
+  if (r && small(r.view)) { no('牙齒太小，請靠近一點拍。'); return; }
+  if (!r || r.conf < (auto === true ? .4 : .2) || r.side > Teeth.SIDE + (auto === true ? 0 : 5) || auto === true && r.flesh < Teeth.FLESH) { no(unclear()); return; } // 自動取景時看不清楚就請使用者重拍，不硬給分數
+  view = r.view; pose = r.pose; teeth = r.teeth.map(t => ({ pos: t.pos, q: t.q, sure: t.sure, p: t.p })); setMode('edit'); update(); }
 
 // ---------- 分數 ----------
 function update() { res = Teeth.score(teeth, arch, pose); raw = Teeth.score(teeth, arch); if (!res.ok) adj = true; setMode('edit'); const un = teeth.filter(t => t.sure < Teeth.SURE), lowRes = !demo && view.fw < 160, turned = !demo && pose && Math.max(Math.abs(pose.yaw), Math.abs(pose.pitch)) > 15;
