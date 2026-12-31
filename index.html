@@ -392,9 +392,8 @@ async function load(source, isDemo) { stop(); const id = ++job; src = source; de
   setMode('frame'); syncSliders(); draw(); say('把前牙移到畫面中央並擺平，再按「開始評分」。'); }
 const unclear = () => arch === 'lower' ? '下排牙齒邊緣被遮住了，請微微張口再拍。' : '看不清楚門牙，請正面、微微張口再拍一張。';
 async function analyse(auto) { const id = ++job; sel = -1; hist = []; const no = t => { res = null; setMode('frame'); syncSliders(); draw(); say(t); };
-  const small = v => !demo && v.fw < 150; if (small(view)) { no('牙齒太小，請靠近一點拍。'); return; } // 六顆前牙不到約 110 像素寬時，網路上的小圖常把整齊的牙齒評得太低
   if (!demo) say('正在分析…'); setMode('frame', true); const r = await Teeth.measure(photo, view, arch, demo).catch(() => null); if (id !== job) return;
-  if (r && small(r.view)) { no('牙齒太小，請靠近一點拍。'); return; }
+  if (r && !demo && r.view.fw < 150) { no('牙齒太小，請靠近一點拍。'); return; } // 六顆前牙不到約 110 像素寬時，網路上的小圖常把整齊的牙齒評得太低
   if (!r || r.conf < (auto === true ? .4 : .2) || r.side > Teeth.SIDE + (auto === true ? 0 : 5) || auto === true && r.flesh < Teeth.FLESH) { no(unclear()); return; } // 自動取景時看不清楚就請使用者重拍，不硬給分數
   view = r.view; pose = r.pose; teeth = r.teeth.map(t => ({ pos: t.pos, q: t.q, sure: t.sure, p: t.p })); setMode('edit'); update(); }
 
