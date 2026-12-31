@@ -141,7 +141,7 @@ const MODEL={"n":[[0],[1,0,3,2,0,3,16,1],[1,1,3,2,0,16,40,1],[1,2,1,1,0,40,80,1]
    小型神經網路（見 tools/model）在照片上找出六顆前牙的四角 → 修正鏡頭角度 → 計分。
    Teeth.open(imageData)                 建立照片（含縮圖階層，各瀏覽器結果一致）
    Teeth.find(photo, arch)               自動找嘴巴並量測
-   Teeth.measure(photo, view, arch)      在指定取景框量測；會自動重新置中，四角以回傳的 view 為準
+   Teeth.measure(photo, view, arch)      在指定取景框量測；會自動重新置中，四角以回傳的 view 為準；stay = true 時取景框不動
    Teeth.score(teeth, arch, pose)        由四角計分 */
 const Teeth = (() => {
   const W = 900, H = 360, NW = 320, NH = 128;
@@ -205,9 +205,9 @@ const Teeth = (() => {
   // 牙齦很紅或偏色的照片，有時轉成灰階反而看得清楚：第一次兩種都看，採用較有把握的一種
   async function looks(p, v, arch, budget = 2500) { await load(); const t0 = Date.now(), at = ([dx, dy, z, da, mir], sat) => once(p, { cx: v.cx + dx * v.fw, cy: v.cy + dy * v.fw, fw: v.fw * z, ang: v.ang + da }, arch, mir, sat), a = at(LOOK[0], 1), b = at(LOOK[0], 0), sat = good(b) > good(a) + .1 ? 0 : 1, R = [sat ? a : b];
     for (const l of LOOK.slice(1)) { await rest(); if (Date.now() - t0 > budget && R.length > 1) break; R.push(at(l, sat)); } return R; }
-  const measure = async (p, v, arch, budget = 2500) => { const t0 = Date.now(); let R = await looks(p, v, arch, budget), r = merge(R, v, arch);
+  const measure = async (p, v, arch, stay = false, budget = 2500) => { const t0 = Date.now(); let R = await looks(p, v, arch, budget), r = merge(R, v, arch);
     // 重新置中後位置有變，就在新位置再看一輪，兩輪一起合併：同一個人換張照片時分數比較穩
-    const n = recenter(outline(r, v), v); if (Math.hypot(n.cx - v.cx, n.cy - v.cy) / v.fw + Math.abs(Math.log(n.fw / v.fw)) + Math.abs(n.ang - v.ang) / 60 >= .03 && n.fw < 4 * p.w && Date.now() - t0 < budget / 2) { v = n; R = [...R, ...await looks(p, v, arch, budget)]; r = merge(R, v, arch); }
+    const n = recenter(outline(r, v), v); if (!stay && Math.hypot(n.cx - v.cx, n.cy - v.cy) / v.fw + Math.abs(Math.log(n.fw / v.fw)) + Math.abs(n.ang - v.ang) / 60 >= .03 && n.fw < 4 * p.w && Date.now() - t0 < budget / 2) { v = n; R = [...R, ...await looks(p, v, arch, budget)]; r = merge(R, v, arch); }
     r.view = v; r.un = uneven(p, v, r.teeth, arch); r.side = sideways(r); r.flesh = flesh(p, v, outline(r, v).teeth, arch); return r; };
   // 取景框座標換回照片座標
   const outline = (r, v) => { const k = v.fw / W, a = v.ang * rad, c = Math.cos(a) * k, s = Math.sin(a) * k; return { teeth: r.teeth.map(t => ({ p: t.sure, q: t.q.map(([x, y]) => [v.cx + (x - W / 2) * c - (y - H / 2) * s, v.cy + (x - W / 2) * s + (y - H / 2) * c]) })) }; };
@@ -300,9 +300,12 @@ const Teeth = (() => {
   const BOW = (17.5 / 20) ** 2, ARC = [-2.3, .3];
   const ramp = (v, good, bad) => 100 * clamp(1 - (v - good) / (bad - good), 0, 1), outside = (v, a, b) => v < Math.min(a, b) ? v - Math.min(a, b) : v > Math.max(a, b) ? v - Math.max(a, b) : 0, deg = r => r / rad;
   // pose 有值時先修正鏡頭角度；沒有時直接用照片上的四角
-  function score(all, arch = 'upper', pose = null) { const raw = grade(all, arch), F = raw.ok && pose && LIFT && lift(all, arch, pose, raw); if (!F) return raw; const out = grade(F.teeth, arch, true); out.geo = out.total;
-    out.parts.forEach((p, k) => { const g = clamp(1 - (p.value - p.good) / (p.bad - p.good), 0, 1), s = g + score.w * (F.parts[k] - g), v = p.bad - s * (p.bad - p.good); p.max = s > .99 ? Math.min(p.max, p.good * 1.55) : v * clamp(p.max / Math.max(1e-3, p.value), 1, 1.55); p.value = v; p.score = Math.round(100 * s); }); out.total = sum(out.parts); return out; }
-  score.w = .85; // 模型估計的分數占多少，其餘用修正後輪廓直接計分。0.85 在真實照片與電腦測試集上最準
+  function score(all, arch = 'upper', pose = null) { const raw = grade(all, arch); if (!raw.ok || !pose || !LIFT) return raw;
+    // 鏡頭角度不可能估得剛剛好：在附近幾個角度各算一次取平均，再混入一點未修正的分數，換一張照片分數才不會跳太多
+    const F = score.near.map(([y, p]) => lift(all, arch, { yaw: pose.yaw + y, pitch: pose.pitch + p }, raw)); if (!F[0]) return raw; const G = F.map(f => grade(f.teeth, arch, true)), out = G[0]; out.geo = out.total; const V = G.map(g => g.parts.map(p => p.value));
+    out.parts.forEach((p, k) => { const at = v => clamp(1 - (v - p.good) / (p.bad - p.good), 0, 1), one = F.map((f, i) => score.w * f.parts[k] + (1 - score.w) * at(V[i][k])), s = (1 - score.raw) * one.reduce((a, b) => a + b, 0) / one.length + score.raw * at(raw.parts[k].value), v = p.bad - s * (p.bad - p.good);
+      p.max = s > .99 ? Math.min(p.max, p.good * 1.55) : v * clamp(p.max / Math.max(1e-3, p.value), 1, 1.55); p.value = v; p.score = Math.round(100 * s); }); out.total = sum(out.parts); return out; }
+  score.w = .85; score.raw = .15; score.near = [[0, 0], [0, 0], [14, 0], [-14, 0], [0, 14], [0, -14]]; // w：模型估計的分數占多少，其餘用修正後輪廓直接計分；raw：未修正的分數占多少；near：左右與上下角度各偏多少度。都是在真實照片與電腦測試集上比較後選的
   const sum = parts => Math.round(.8 * parts.reduce((s, p) => s + p.score * p.weight, 0) + .2 * Math.min(...parts.map(p => p.score)));
   function grade(all, arch, flat = false) {
     const A = ARCH[arch], up = arch === 'upper' ? 1 : -1;
@@ -390,7 +393,7 @@ async function load(source, isDemo) { stop(); const id = ++job; src = source; de
 const unclear = () => arch === 'lower' ? '下排牙齒邊緣被遮住了，請微微張口再拍。' : '看不清楚門牙，請正面、微微張口再拍一張。';
 async function analyse(auto) { const id = ++job; sel = -1; hist = []; const no = t => { res = null; setMode('frame'); syncSliders(); draw(); say(t); };
   const small = v => !demo && v.fw < 110; if (small(view)) { no('牙齒太小，請靠近一點拍。'); return; } // 六顆前牙約 80 像素寬以下，分數不可靠
-  if (!demo) say('正在分析…'); setMode('frame', true); const r = await Teeth.measure(photo, view, arch).catch(() => null); if (id !== job) return;
+  if (!demo) say('正在分析…'); setMode('frame', true); const r = await Teeth.measure(photo, view, arch, demo).catch(() => null); if (id !== job) return;
   if (r && small(r.view)) { no('牙齒太小，請靠近一點拍。'); return; }
   if (!r || r.conf < (auto === true ? .4 : .2) || r.side > Teeth.SIDE + (auto === true ? 0 : 5) || auto === true && r.flesh < Teeth.FLESH) { no(unclear()); return; } // 自動取景時看不清楚就請使用者重拍，不硬給分數
   view = r.view; pose = r.pose; teeth = r.teeth.map(t => ({ pos: t.pos, q: t.q, sure: t.sure, p: t.p })); setMode('edit'); update(); }
